@@ -99,6 +99,7 @@ export const RemoteKey = {
 export type RemoteKey = (typeof RemoteKey)[keyof typeof RemoteKey];
 
 export type TransferStatus =
+  | "awaitingApproval"
   | "preparing"
   | "uploading"
   | "completed"
@@ -221,3 +222,61 @@ export type InstallUpdateOutcome =
   | { outcome: "restarting" }
   | { outcome: "installerLaunched" }
   | { outcome: "permissionRequired" };
+
+export interface TrustedDevice {
+  fingerprint: string;
+  name: string;
+  deviceType: DeviceType;
+  os: DeviceOs;
+  pairedAtMs: number;
+  lastSeenAtMs: number;
+}
+
+export interface BlockedDevice {
+  fingerprint: string;
+  name: string;
+  deviceType: DeviceType;
+  os: DeviceOs;
+  blockedAtMs: number;
+}
+
+export interface TrustSnapshot {
+  paired: TrustedDevice[];
+  blocked: BlockedDevice[];
+}
+
+export interface PairSessionInfo {
+  pin: string;
+  qrPayload: string;
+  expiresAtMs: number;
+  fingerprint: string;
+  port: number;
+  ip?: string | null;
+}
+
+export type TransferDecision = "accept" | "decline" | "block";
+
+export interface IncomingTransferFile {
+  fileName: string;
+  size: number;
+}
+
+export interface IncomingTransferRequest {
+  requestId: string;
+  senderName: string;
+  senderFingerprint: string;
+  senderAddress: string;
+  senderDeviceType: DeviceType;
+  senderOs: DeviceOs;
+  fileCount: number;
+  totalBytes: number;
+  files: IncomingTransferFile[];
+}
+
+export interface IncomingTransferCompletedEvent {
+  senderName: string;
+  senderFingerprint?: string | null;
+  fileCount: number;
+  firstFileName: string;
+  totalBytes: number;
+}

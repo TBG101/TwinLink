@@ -11,6 +11,7 @@ interface DeviceHeaderProps {
   keyboardOpen: boolean;
   canSendFiles: boolean;
   mobileHost?: boolean;
+  showControls?: boolean;
   onBack: () => void;
   onToggleKeyboard: () => void;
   onSendFiles: () => void;
@@ -26,6 +27,7 @@ export function DeviceHeader({
   keyboardOpen,
   canSendFiles,
   mobileHost = false,
+  showControls = true,
   onBack,
   onToggleKeyboard,
   onSendFiles,
@@ -54,7 +56,7 @@ export function DeviceHeader({
         </span>
       </div>
 
-      {!mobileHost && (
+      {!mobileHost && showControls && (
         <>
           <button
             type="button"

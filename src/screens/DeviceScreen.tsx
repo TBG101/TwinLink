@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Power, RotateCcw } from "lucide-react";
+import { Ban, KeyRound, Lock, Power, RotateCcw, ScanLine, Upload } from "lucide-react";
 import {
   cancelTransfer,
   connectHost,
@@ -38,7 +38,9 @@ import { Touchpad } from "../components/device/Touchpad";
 import type { SwipeDirection } from "../components/device/touchpadGestures";
 import { TransferProgressDialog } from "../components/device/TransferProgressDialog";
 import { UploadOnlyPanel } from "../components/device/UploadOnlyPanel";
+import { PairJoinModal, scanAndPairQr } from "../components/trust/PairJoinModal";
 import { useSettings } from "../context/SettingsContext";
+import { useTrust } from "../context/TrustContext";
 import { logger } from "../utils/logger";
 
 const SENTINEL = "\u200B";
@@ -49,8 +51,13 @@ interface DeviceScreenProps {
 }
 
 export function DeviceScreen({ host, onBack }: DeviceScreenProps) {
-  const { settings } = useSettings();
+  const { settings, runtimeInfo } = useSettings();
+  const { isPaired, isBlocked, unpair } = useTrust();
   const isMobileHost = host.deviceType === "android" || host.deviceType === "ios";
+  const hostIsPaired = isPaired(host.fingerprint);
+  const hostIsBlocked = isBlocked(host.fingerprint);
+  const canScanQr = runtimeInfo !== null && !runtimeInfo.isDesktop;
+
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [activeModifiers, setActiveModifiers] = useState<Set<KeyModifier>>(
     () => new Set()
@@ -60,16 +67,16 @@ export function DeviceScreen({ host, onBack }: DeviceScreenProps) {
   );
   const [transferProgress, setTransferProgress] =
     useState<TransferProgress | null>(null);
+  const [pairModalOpen, setPairModalOpen] = useState(false);
+  const [pairError, setPairError] = useState<string | null>(null);
+  const [controlError, setControlError] = useState<
+    "not_paired" | "blocked" | null
+  >(null);
 
   const keyboardInputRef = useRef<HTMLInputElement | null>(null);
+  const canControl = !isMobileHost && hostIsPaired && controlError === null;
 
   useEffect(() => {
-    if (!isMobileHost) {
-      connectHost(host.address, host.port, host.fingerprint).catch((err) => {
-        logger.error("device", `Failed to connect host ${host.address}:${host.port}`, err);
-      });
-    }
-
     let unlisten: (() => void) | undefined;
     onTransferProgress((progress) => {
       setTransferProgress(progress);
@@ -79,13 +86,42 @@ export function DeviceScreen({ host, onBack }: DeviceScreenProps) {
 
     return () => {
       unlisten?.();
-      if (!isMobileHost) {
-        disconnectHost().catch((err) => {
-          logger.warn("device", "Failed to disconnect host", err);
-        });
-      }
     };
-  }, [host.address, host.port, host.fingerprint, isMobileHost]);
+  }, []);
+
+  useEffect(() => {
+    if (isMobileHost || !hostIsPaired) {
+      return;
+    }
+
+    setControlError(null);
+    let cancelled = false;
+
+    connectHost(host.address, host.port, host.fingerprint).catch((err) => {
+      if (cancelled) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.error(
+        "device",
+        `Failed to connect host ${host.address}:${host.port}`,
+        err
+      );
+      if (msg.startsWith("NOT_PAIRED")) {
+        setControlError("not_paired");
+        if (host.fingerprint) {
+          unpair(host.fingerprint).catch(() => {});
+        }
+      } else if (msg.startsWith("BLOCKED")) {
+        setControlError("blocked");
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      disconnectHost().catch((err) => {
+        logger.warn("device", "Failed to disconnect host", err);
+      });
+    };
+  }, [host.address, host.port, host.fingerprint, isMobileHost, hostIsPaired, unpair]);
 
   const resetSentinel = useCallback(() => {
     const input = keyboardInputRef.current;
@@ -257,6 +293,7 @@ export function DeviceScreen({ host, onBack }: DeviceScreenProps) {
         keyboardOpen={keyboardOpen}
         canSendFiles={host.transferPort != null}
         mobileHost={isMobileHost}
+        showControls={canControl}
         onBack={onBack}
         onToggleKeyboard={toggleKeyboard}
         onSendFiles={handleSendFiles}
@@ -284,8 +321,110 @@ export function DeviceScreen({ host, onBack }: DeviceScreenProps) {
         <UploadOnlyPanel
           hostName={host.name || host.address}
           canSendFiles={host.transferPort != null}
+          isPaired={hostIsPaired}
           onSendFiles={handleSendFiles}
+          onPair={() => {
+            setPairError(null);
+            setPairModalOpen(true);
+          }}
         />
+      ) : !canControl ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center px-2">
+          <div className="w-full max-w-[380px] rounded-3xl border border-border bg-surface p-6 text-center">
+            <div
+              className={`mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl ${
+                controlError === "blocked" || hostIsBlocked
+                  ? "bg-danger/14 text-danger"
+                  : "bg-primary/14 text-primary"
+              }`}
+            >
+              {controlError === "blocked" || hostIsBlocked ? (
+                <Ban size={26} />
+              ) : (
+                <Lock size={26} />
+              )}
+            </div>
+
+            <h2 className="m-0 text-lg font-semibold text-text-primary">
+              {controlError === "blocked" || hostIsBlocked
+                ? "Blocked by host"
+                : controlError === "not_paired"
+                  ? "Pairing required"
+                  : `Pair to control ${host.name || host.address}`}
+            </h2>
+
+            <p className="mt-2 mb-0 text-sm text-text-secondary">
+              {controlError === "blocked"
+                ? "This device has been blocked by the host and cannot connect or send files."
+                : hostIsBlocked
+                  ? "You have blocked this device. Unblock it in Settings → Paired & blocked devices to interact with it."
+                  : controlError === "not_paired"
+                    ? "This device is no longer paired with you. Pair again using a PIN or QR code."
+                    : "Remote control requires pairing. You can still send files without pairing — the receiver will be prompted to accept."}
+            </p>
+
+            {pairError && (
+              <div className="mt-3 rounded-xl border border-danger/30 bg-danger/12 px-3 py-2 text-xs text-danger">
+                {pairError}
+              </div>
+            )}
+
+            <div className="mt-5 flex flex-col gap-2.5">
+              {controlError !== "blocked" && !hostIsBlocked && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPairError(null);
+                      setPairModalOpen(true);
+                    }}
+                    className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-primary px-5 py-3.5 text-sm font-semibold text-[#1c1b1f] transition duration-150 active:scale-[0.98]"
+                  >
+                    <KeyRound size={17} />
+                    <span>Pair with PIN</span>
+                  </button>
+
+                  {canScanQr && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPairError(null);
+                        scanAndPairQr(host)
+                          .then((paired) => {
+                            if (paired) {
+                              setControlError(null);
+                            }
+                          })
+                          .catch((err) => {
+                            setPairError(
+                              err instanceof Error ? err.message : String(err)
+                            );
+                          });
+                      }}
+                      className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-surface-high px-5 py-3 text-sm font-semibold text-text-primary transition duration-150 hover:bg-[#2b2b31] active:scale-[0.98]"
+                    >
+                      <ScanLine size={17} />
+                      <span>Scan QR code</span>
+                    </button>
+                  )}
+                </>
+              )}
+
+              {host.transferPort != null &&
+                controlError !== "blocked" &&
+                !hostIsBlocked && (
+                  <button
+                    type="button"
+                    onClick={handleSendFiles}
+                    className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl border border-border bg-bg px-5 py-3 text-sm font-semibold text-text-primary transition duration-150 hover:bg-surface-high active:scale-[0.98]"
+                  >
+                    <Upload size={16} />
+                    <span>Send files</span>
+                  </button>
+                )}
+            </div>
+          </div>
+        </div>
       ) : (
         <>
           <MediaControlBar
@@ -451,6 +590,17 @@ export function DeviceScreen({ host, onBack }: DeviceScreenProps) {
           cancelTransfer().catch(() => {});
         }}
         onClose={() => setTransferProgress(null)}
+      />
+
+      <PairJoinModal
+        open={pairModalOpen}
+        host={host}
+        canScanQr={canScanQr}
+        onPaired={() => {
+          setPairModalOpen(false);
+          setControlError(null);
+        }}
+        onClose={() => setPairModalOpen(false)}
       />
       </div>
     </div>

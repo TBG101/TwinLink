@@ -17,6 +17,15 @@ import type {
   UpdateProgressEvent,
   InstallUpdateOutcome,
   VolumeAction,
+  BlockedDevice,
+  DeviceOs,
+  DeviceType,
+  IncomingTransferCompletedEvent,
+  IncomingTransferRequest,
+  PairSessionInfo,
+  TransferDecision,
+  TrustSnapshot,
+  TrustedDevice,
 } from "./types";
 
 export function getDeviceFingerprint(): Promise<string> {
@@ -219,3 +228,112 @@ export function onUpdateProgress(
     handler(event.payload);
   });
 }
+
+export function getTrustSnapshot(): Promise<TrustSnapshot> {
+  return invoke("get_trust_snapshot");
+}
+
+export function startPairSession(): Promise<PairSessionInfo> {
+  return invoke("start_pair_session");
+}
+
+export function cancelPairSession(): Promise<void> {
+  return invoke("cancel_pair_session");
+}
+
+export function pairWithHost(params: {
+  address: string;
+  port: number;
+  fingerprint?: string | null;
+  pin: string;
+  hostName?: string | null;
+  deviceType?: DeviceType | null;
+  os?: DeviceOs | null;
+}): Promise<TrustedDevice> {
+  return invoke("pair_with_host", {
+    address: params.address,
+    port: params.port,
+    fingerprint: params.fingerprint ?? null,
+    pin: params.pin,
+    hostName: params.hostName ?? null,
+    deviceType: params.deviceType ?? null,
+    os: params.os ?? null,
+  });
+}
+
+export function unpairDevice(
+  fingerprint: string,
+  address?: string | null,
+  port?: number | null
+): Promise<TrustSnapshot> {
+  return invoke("unpair_device", {
+    fingerprint,
+    address: address ?? null,
+    port: port ?? null,
+  });
+}
+
+export function blockDevice(device: {
+  fingerprint: string;
+  name: string;
+  deviceType: DeviceType;
+  os: DeviceOs;
+}): Promise<TrustSnapshot> {
+  return invoke("block_device", device);
+}
+
+export function unblockDevice(fingerprint: string): Promise<TrustSnapshot> {
+  return invoke("unblock_device", { fingerprint });
+}
+
+export function respondTransferRequest(
+  requestId: string,
+  decision: TransferDecision
+): Promise<void> {
+  return invoke("respond_transfer_request", { requestId, decision });
+}
+
+export function onTrustStoreUpdated(
+  handler: (snapshot: TrustSnapshot) => void
+): Promise<UnlistenFn> {
+  return listen<TrustSnapshot>("trust-store-updated", (event) => {
+    handler(event.payload);
+  });
+}
+
+export function onPairSessionCompleted(
+  handler: (device: TrustedDevice) => void
+): Promise<UnlistenFn> {
+  return listen<TrustedDevice>("pair-session-completed", (event) => {
+    handler(event.payload);
+  });
+}
+
+export function onIncomingTransferRequest(
+  handler: (req: IncomingTransferRequest) => void
+): Promise<UnlistenFn> {
+  return listen<IncomingTransferRequest>("incoming-transfer-request", (event) => {
+    handler(event.payload);
+  });
+}
+
+export function onIncomingTransferRequestDismissed(
+  handler: (requestId: string) => void
+): Promise<UnlistenFn> {
+  return listen<string>("incoming-transfer-request-dismissed", (event) => {
+    handler(event.payload);
+  });
+}
+
+export function onIncomingTransferCompleted(
+  handler: (event: IncomingTransferCompletedEvent) => void
+): Promise<UnlistenFn> {
+  return listen<IncomingTransferCompletedEvent>(
+    "incoming-transfer-completed",
+    (event) => {
+      handler(event.payload);
+    }
+  );
+}
+
+export type { BlockedDevice };

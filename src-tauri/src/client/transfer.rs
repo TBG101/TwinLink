@@ -15,9 +15,12 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
-use crate::client::models::{TransferProgress, TransferStatus, TwinLinkHost};
+use crate::client::models::{DeviceOs, DeviceType, TransferProgress, TransferStatus, TwinLinkHost};
+use crate::host;
 use crate::identity::IdentityState;
 use crate::tls::{connect_quic, ALPN_H3};
+use crate::trust::{PeerTrustStatus, TrustState};
+use crate::SettingsState;
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(32);
@@ -31,14 +34,18 @@ pub struct TransferState {
 
 #[derive(Clone)]
 struct ActiveSession {
-    send_request: H3SendRequest,
-    session_id: String,
+    conn: Option<quinn::Connection>,
+    send_request: Option<H3SendRequest>,
+    session_id: Option<String>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PrepareRequestOwned {
     files: HashMap<String, PrepareFileEntryOwned>,
+    sender_name: String,
+    sender_device_type: DeviceType,
+    sender_os: DeviceOs,
 }
 
 #[derive(Serialize)]
@@ -183,6 +190,8 @@ pub async fn send_files(
     paths: Vec<String>,
     state: State<'_, TransferState>,
     identity: State<'_, IdentityState>,
+    settings: State<'_, SettingsState>,
+    trust: State<'_, TrustState>,
 ) -> Result<(), String> {
     let transfer_port = host.transfer_port.unwrap_or(host.port);
     if paths.is_empty() {
@@ -305,8 +314,26 @@ pub async fn send_files(
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
 
+    let is_paired = host
+        .fingerprint
+        .as_deref()
+        .map(|fp| trust.store.status(fp) == PeerTrustStatus::Paired)
+        .unwrap_or(false);
+
+    state
+        .set_active_session(Some(ActiveSession {
+            conn: Some(conn.clone()),
+            send_request: Some(send_request.clone()),
+            session_id: None,
+        }))
+        .await;
+
+    let sender_name = host::effective_device_name(&settings.store.get());
     let prepare_body = match serde_json::to_vec(&PrepareRequestOwned {
         files: owned_entries,
+        sender_name,
+        sender_device_type: host::current_device_type(),
+        sender_os: host::current_os(),
     }) {
         Ok(b) => b,
         Err(err) => {
@@ -354,12 +381,37 @@ pub async fn send_files(
         return Err(msg);
     }
 
+    if !is_paired {
+        emit_progress(
+            &app,
+            TransferProgress {
+                status: TransferStatus::AwaitingApproval,
+                total_files,
+                completed_files: 0,
+                current_file_name: host.name.clone(),
+                bytes_sent: 0,
+                total_bytes,
+                error_message: None,
+            },
+        );
+    }
+
     let prepare_res = match prepare_stream.recv_response().await {
         Ok(r) => r,
         Err(err) => {
+            if state.canceled.load(Ordering::SeqCst) {
+                log::info!("Upload canceled while waiting for receiver approval");
+                emit_canceled(&app, total_files, 0, "", 0, total_bytes);
+                state.set_active_session(None).await;
+                conn.close(0u32.into(), b"canceled");
+                driver_task.abort();
+                drop(client_ep);
+                return Ok(());
+            }
             let msg = format!("Prepare response failed: {err}");
             log::error!("{msg}");
             emit_error(&app, total_files, 0, total_bytes, &msg);
+            state.set_active_session(None).await;
             conn.close(0u32.into(), b"prepare-recv-failed");
             driver_task.abort();
             return Err(msg);
@@ -371,6 +423,7 @@ pub async fn send_files(
         Err(err) => {
             log::error!("Prepare response body failed: {err}");
             emit_error(&app, total_files, 0, total_bytes, &err);
+            state.set_active_session(None).await;
             conn.close(0u32.into(), b"prepare-body-failed");
             driver_task.abort();
             return Err(err);
@@ -379,10 +432,23 @@ pub async fn send_files(
 
     if !prepare_res.status().is_success() {
         let status = prepare_res.status();
-        let body = String::from_utf8_lossy(&prepare_bytes);
-        let msg = format!("Prepare failed ({status}): {body}");
+        let parsed_err = serde_json::from_slice::<serde_json::Value>(&prepare_bytes).ok();
+        let code = parsed_err
+            .as_ref()
+            .and_then(|v| v.get("code"))
+            .and_then(|v| v.as_str());
+        let msg = match code {
+            Some("declined") => format!("{} declined the transfer.", host.name),
+            Some("blocked") => format!("{} has blocked this device.", host.name),
+            Some("timeout") => format!("{} did not respond in time.", host.name),
+            _ => {
+                let body = String::from_utf8_lossy(&prepare_bytes);
+                format!("Prepare failed ({status}): {body}")
+            }
+        };
         log::error!("{msg}");
         emit_error(&app, total_files, 0, total_bytes, &msg);
+        state.set_active_session(None).await;
         conn.close(0u32.into(), b"prepare-status-error");
         driver_task.abort();
         return Err(msg);
@@ -407,8 +473,9 @@ pub async fn send_files(
     );
     state
         .set_active_session(Some(ActiveSession {
-            send_request: send_request.clone(),
-            session_id: session_id.clone(),
+            conn: Some(conn.clone()),
+            send_request: Some(send_request.clone()),
+            session_id: Some(session_id.clone()),
         }))
         .await;
 
@@ -649,16 +716,18 @@ pub async fn cancel_transfer(state: State<'_, TransferState>) -> Result<(), Stri
 
     let session = state.active_session.lock().await.clone();
 
-    if let Some(mut s) = session {
-        let uri = format!(
-            "https://twinlink/api/transfer/cancel?sessionId={}",
-            s.session_id
-        );
-        if let Ok(req) = Request::builder().method(Method::POST).uri(uri).body(()) {
-            if let Ok(mut stream) = s.send_request.send_request(req).await {
-                let _ = stream.finish().await;
-                let _ = stream.recv_response().await;
+    if let Some(s) = session {
+        if let (Some(mut send_request), Some(session_id)) = (s.send_request, s.session_id) {
+            let uri = format!("https://twinlink/api/transfer/cancel?sessionId={session_id}");
+            if let Ok(req) = Request::builder().method(Method::POST).uri(uri).body(()) {
+                if let Ok(mut stream) = send_request.send_request(req).await {
+                    let _ = stream.finish().await;
+                    let _ = stream.recv_response().await;
+                }
             }
+        }
+        if let Some(conn) = s.conn {
+            conn.close(0u32.into(), b"canceled");
         }
     }
 

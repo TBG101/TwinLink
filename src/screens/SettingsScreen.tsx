@@ -8,6 +8,7 @@ import {
   FolderOpen,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Trash2,
 } from "lucide-react";
 import {
@@ -23,12 +24,14 @@ import {
   SettingsToggleRow,
 } from "../components/settings/SettingsControls";
 import { useSettings } from "../context/SettingsContext";
+import { useTrust } from "../context/TrustContext";
 import { useUpdater } from "../context/UpdateContext";
 import { formatBytes } from "../utils/format";
 
 interface SettingsScreenProps {
   onBack: () => void;
   onOpenLogs: () => void;
+  onOpenTrustedDevices: () => void;
 }
 
 const ICON_BTN_BASE =
@@ -37,7 +40,9 @@ const ICON_BTN_BASE =
 export function SettingsScreen({
   onBack,
   onOpenLogs,
+  onOpenTrustedDevices,
 }: SettingsScreenProps) {
+  const { pairedDevices, blockedDevices } = useTrust();
   const {
     settings,
     runtimeInfo,
@@ -392,6 +397,20 @@ export function SettingsScreen({
             )}
 
             <SettingsSection title="Host & Security">
+              <SettingsActionRow
+                title="Paired & blocked devices"
+                subtitle={`${pairedDevices.length} paired · ${blockedDevices.length} blocked`}
+                actions={
+                  <button
+                    type="button"
+                    className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-xl bg-surface-high px-3 text-xs font-semibold text-text-primary transition hover:bg-[#2b2b31] active:scale-[0.95]"
+                    onClick={onOpenTrustedDevices}
+                  >
+                    <ShieldCheck size={14} />
+                    <span>Manage</span>
+                  </button>
+                }
+              />
               <SettingsToggleRow
                 title="Discoverable on LAN"
                 description="Advertise this device and accept incoming connections"

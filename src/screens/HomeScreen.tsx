@@ -11,6 +11,10 @@ import { DiscoveryError } from "../components/home/DiscoveryError";
 import { HomeHeader } from "../components/home/HomeHeader";
 import { SearchingState } from "../components/home/SearchingState";
 import { UpdateBanner } from "../components/home/UpdateBanner";
+import { PairHostModal } from "../components/trust/PairHostModal";
+import { scanAndPairQr } from "../components/trust/PairJoinModal";
+import { useSettings } from "../context/SettingsContext";
+import { useTrust } from "../context/TrustContext";
 import { logger } from "../utils/logger";
 
 interface HomeScreenProps {
@@ -26,10 +30,16 @@ export function HomeScreen({
   onOpenHistory,
   onOpenSettings,
 }: HomeScreenProps) {
+  const { runtimeInfo } = useSettings();
+  const { isPaired, isBlocked } = useTrust();
   const [hosts, setHosts] = useState<TwinLinkHost[]>([]);
   const [hasError, setHasError] = useState(false);
   const [isRescanning, setIsRescanning] = useState(false);
   const [ownFingerprint, setOwnFingerprint] = useState<string | null>(null);
+  const [pairOpen, setPairOpen] = useState(false);
+  const [pairError, setPairError] = useState<string | null>(null);
+
+  const canScanQr = runtimeInfo !== null && !runtimeInfo.isDesktop;
 
   const runDiscovery = useCallback(async () => {
     setHasError(false);
@@ -86,10 +96,19 @@ export function HomeScreen({
           isRescanning={isRescanning}
           fingerprint={ownFingerprint}
           onRescan={handleRescan}
+          onOpenPair={() => {
+            setPairError(null);
+            setPairOpen(true);
+          }}
           onOpenHistory={onOpenHistory}
           onOpenSettings={onOpenSettings}
         />
         <UpdateBanner />
+        {pairError && (
+          <div className="mx-4 mt-2 rounded-xl border border-danger/30 bg-danger/12 px-3.5 py-2.5 text-xs text-danger">
+            {pairError}
+          </div>
+        )}
         <main className="flex flex-1 flex-col">
           {hasError ? (
             <DiscoveryError onRetry={handleRescan} />
@@ -97,17 +116,37 @@ export function HomeScreen({
             <SearchingState />
           ) : (
             <div className="grid grid-cols-1 gap-3 px-4 pt-2 pb-6 sm:grid-cols-2">
-              {hosts.map((host, index) => (
-                <DeviceCard
-                  key={`${host.name}-${host.address}`}
-                  host={host}
-                  index={index}
-                  onSelect={onSelectHost}
-                />
-              ))}
+              {hosts.map((host, index) => {
+                const trustStatus = isBlocked(host.fingerprint)
+                  ? "blocked"
+                  : isPaired(host.fingerprint)
+                    ? "paired"
+                    : "unknown";
+                return (
+                  <DeviceCard
+                    key={`${host.name}-${host.address}`}
+                    host={host}
+                    index={index}
+                    trustStatus={trustStatus}
+                    onSelect={onSelectHost}
+                  />
+                );
+              })}
             </div>
           )}
         </main>
+        <PairHostModal
+          open={pairOpen}
+          canScanQr={canScanQr}
+          onScanQr={() => {
+            setPairOpen(false);
+            setPairError(null);
+            scanAndPairQr().catch((err) => {
+              setPairError(err instanceof Error ? err.message : String(err));
+            });
+          }}
+          onClose={() => setPairOpen(false)}
+        />
       </div>
     </div>
   );

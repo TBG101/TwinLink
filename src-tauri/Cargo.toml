@@ -15,6 +15,7 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
 tauri-plugin-log = "2"
+tauri-plugin-notification = "2"
 log = "0.4"
 mdns-sd = "0.22.1"
 rmp-serde = "1"
@@ -45,3 +46,6 @@ jni = "0.21"
 ndk-context = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json", "stream"] }
 futures-util = "0.3"
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-barcode-scanner = "2"

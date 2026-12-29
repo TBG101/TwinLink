@@ -11,6 +11,7 @@ mod logging;
 mod protocol;
 mod settings;
 mod tls;
+mod trust;
 mod updater;
 
 use client::discovery::{get_hosts, start_discovery, stop_discovery, DiscoveryState};
@@ -24,6 +25,11 @@ use host::transfer::history::{DownloadHistoryEntry, DownloadHistoryStore};
 use identity::{generate_identity, get_device_fingerprint, load_or_create_identity, IdentityState};
 use logging::{clear_logs, get_recent_logs, open_log_folder};
 use settings::{AppSettings, RuntimeInfo, SettingsStore};
+use trust::{
+    block_device, cancel_pair_session, get_trust_snapshot, pair_with_host,
+    respond_transfer_request, start_pair_session, unblock_device, unpair_device, TrustState,
+    TrustStore,
+};
 use updater::{check_for_update, install_update, UpdaterState};
 
 static DEV_BUILD: AtomicBool = AtomicBool::new(cfg!(debug_assertions));
@@ -34,8 +40,8 @@ pub(crate) fn is_dev_build() -> bool {
 
 struct HistoryState(Arc<DownloadHistoryStore>);
 
-struct SettingsState {
-    store: Arc<SettingsStore>,
+pub(crate) struct SettingsState {
+    pub(crate) store: Arc<SettingsStore>,
     default_download_dir: PathBuf,
 }
 
@@ -305,7 +311,13 @@ pub fn run() {
     let mut builder = tauri::Builder::default()
         .plugin(logging::build_plugin())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init());
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_notification::init());
+
+    #[cfg(mobile)]
+    {
+        builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+    }
 
     #[cfg(desktop)]
     {
@@ -349,6 +361,13 @@ pub fn run() {
             let history_store = Arc::new(DownloadHistoryStore::load_or_create(&app_data_dir));
             app.manage(HistoryState(Arc::clone(&history_store)));
 
+            let trust_store = Arc::new(TrustStore::load_or_create(&app_data_dir));
+            let trust_state = TrustState::new(Arc::clone(&trust_store));
+            let host_pairing = Arc::clone(&trust_state.pairing);
+            let host_pending = Arc::clone(&trust_state.pending_transfers);
+            let host_control_registry = Arc::clone(&trust_state.control_registry);
+            app.manage(trust_state);
+
             let transfer_dir = resolve_transfer_dir(app);
             let settings_store = Arc::new(SettingsStore::load_or_create(&app_data_dir));
             let initial_settings = settings_store.get();
@@ -381,6 +400,10 @@ pub fn run() {
                 host_identity,
                 history_store,
                 Arc::clone(&settings_store),
+                trust_store,
+                host_pairing,
+                host_pending,
+                host_control_registry,
                 app.handle().clone(),
             );
 
@@ -420,6 +443,14 @@ pub fn run() {
             open_log_folder,
             check_for_update,
             install_update,
+            get_trust_snapshot,
+            start_pair_session,
+            cancel_pair_session,
+            pair_with_host,
+            unpair_device,
+            block_device,
+            unblock_device,
+            respond_transfer_request,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
