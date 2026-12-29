@@ -160,7 +160,9 @@ impl TrustStore {
 
         let next = {
             let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
-            guard.blocked.retain(|d| d.fingerprint != device.fingerprint);
+            guard
+                .blocked
+                .retain(|d| d.fingerprint != device.fingerprint);
             if let Some(existing) = guard
                 .paired
                 .iter_mut()
@@ -368,7 +370,12 @@ impl PairingManager {
         }
     }
 
-    pub fn start_session(&self, fingerprint: &str, port: u16, device_name: &str) -> PairSessionInfo {
+    pub fn start_session(
+        &self,
+        fingerprint: &str,
+        port: u16,
+        device_name: &str,
+    ) -> PairSessionInfo {
         let pin_num = Uuid::new_v4().as_u128() % 1_000_000;
         let pin = format!("{pin_num:06}");
         let expires_at = Instant::now() + self.ttl;
@@ -645,6 +652,7 @@ pub fn cancel_pair_session(state: State<'_, TrustState>) {
     log::debug!("Canceled active pairing session");
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn pair_with_host(
     address: String,
@@ -679,13 +687,12 @@ pub async fn pair_with_host(
     let peer_fp = crate::tls::peer_fingerprint(&conn)
         .ok_or_else(|| "Host did not present a TLS certificate".to_string())?;
 
-    let (mut driver, mut send_request) =
-        h3::client::new(h3_quinn::Connection::new(conn.clone()))
-            .await
-            .map_err(|e| {
-                conn.close(0u32.into(), b"h3-init-failed");
-                format!("HTTP/3 setup failed: {e}")
-            })?;
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .map_err(|e| {
+            conn.close(0u32.into(), b"h3-init-failed");
+            format!("HTTP/3 setup failed: {e}")
+        })?;
     let driver_task = tokio::spawn(async move {
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
@@ -754,8 +761,8 @@ pub async fn pair_with_host(
             return Err(message);
         }
 
-        let parsed: PairCompleteResponse = serde_json::from_slice(&body)
-            .map_err(|e| format!("Invalid pair response: {e}"))?;
+        let parsed: PairCompleteResponse =
+            serde_json::from_slice(&body).map_err(|e| format!("Invalid pair response: {e}"))?;
 
         let now = now_ms();
         let trusted = TrustedDevice {
@@ -860,7 +867,9 @@ pub fn block_device(
         os,
         blocked_at_ms: now_ms(),
     })?;
-    state.control_registry.disconnect_peer(&fp, 4003, b"blocked");
+    state
+        .control_registry
+        .disconnect_peer(&fp, 4003, b"blocked");
     let _ = app.emit("trust-store-updated", &snapshot);
     log::info!("Blocked device fp={}", crate::logging::short_fp(&fp));
     Ok(snapshot)
@@ -920,7 +929,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(snap.paired.len(), 1);
-        assert_eq!(store.status("  abcdef1234567890  "), PeerTrustStatus::Paired);
+        assert_eq!(
+            store.status("  abcdef1234567890  "),
+            PeerTrustStatus::Paired
+        );
 
         let reloaded = TrustStore::load_or_create(&dir);
         assert_eq!(reloaded.status(fp), PeerTrustStatus::Paired);
@@ -1011,11 +1023,7 @@ mod tests {
         // Single-use success
         let session2 = pm.start_session("aabbcc", 8888, "My PC");
         assert_eq!(
-            pm.verify_and_consume(&format!(
-                "{} {}",
-                &session2.pin[..3],
-                &session2.pin[3..]
-            )),
+            pm.verify_and_consume(&format!("{} {}", &session2.pin[..3], &session2.pin[3..])),
             Ok(())
         );
         assert_eq!(

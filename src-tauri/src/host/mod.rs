@@ -92,6 +92,7 @@ pub fn sync_advertisement(settings: &AppSettings, fingerprint: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn start_host_daemon(
     default_download_dir: PathBuf,
     identity: DeviceIdentity,

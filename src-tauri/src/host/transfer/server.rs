@@ -8,9 +8,9 @@ use std::time::Duration;
 use bytes::{Buf, Bytes};
 use h3::server::RequestStream;
 use http::{Method, Request, Response, StatusCode};
-use tauri::{AppHandle, Emitter};
 #[cfg(desktop)]
 use tauri::Manager;
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use uuid::Uuid;
@@ -67,6 +67,7 @@ fn extract_peer_info(conn: &quinn::Connection) -> PeerInfo {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_h3_connection(
     conn: quinn::Connection,
     store: Arc<SessionStore>,
@@ -462,10 +463,7 @@ async fn handle_prepare_upload(
             return;
         }
         Err(_) => {
-            log::warn!(
-                "Failed reading prepare-upload body from {}",
-                peer.address
-            );
+            log::warn!("Failed reading prepare-upload body from {}", peer.address);
             send_text_response(stream, StatusCode::BAD_REQUEST, "Invalid request body").await;
             return;
         }
@@ -704,10 +702,12 @@ async fn handle_upload(
         safe_name,
         file_type,
         size: _expected_size,
-    } = match ctx
-        .store
-        .validate_and_get_file(session_id, file_id, token, peer.fingerprint.as_deref())
-    {
+    } = match ctx.store.validate_and_get_file(
+        session_id,
+        file_id,
+        token,
+        peer.fingerprint.as_deref(),
+    ) {
         Ok(v) => v,
         Err(TransferError::SessionNotFound | TransferError::FileNotFound) => {
             log::warn!(
@@ -1470,7 +1470,10 @@ mod tests {
         s1.finish().await.unwrap();
         let r1 = s1.recv_response().await.unwrap();
         assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(trust.status(&client_id.fingerprint), PeerTrustStatus::Unknown);
+        assert_eq!(
+            trust.status(&client_id.fingerprint),
+            PeerTrustStatus::Unknown
+        );
 
         let ok_req = Request::builder()
             .method(Method::POST)
@@ -1490,7 +1493,10 @@ mod tests {
         s2.finish().await.unwrap();
         let r2 = s2.recv_response().await.unwrap();
         assert_eq!(r2.status(), StatusCode::OK);
-        assert_eq!(trust.status(&client_id.fingerprint), PeerTrustStatus::Paired);
+        assert_eq!(
+            trust.status(&client_id.fingerprint),
+            PeerTrustStatus::Paired
+        );
 
         client_conn.close(0u32.into(), b"done");
         client_ep.wait_idle().await;
@@ -1502,7 +1508,8 @@ mod tests {
     async fn h3_unpaired_transfer_honors_accept_decline_and_block() {
         let server_id = generate_identity().unwrap();
         let client_id = generate_identity().unwrap();
-        let dest_dir = std::env::temp_dir().join(format!("twinlink_unpaired_test_{}", Uuid::new_v4()));
+        let dest_dir =
+            std::env::temp_dir().join(format!("twinlink_unpaired_test_{}", Uuid::new_v4()));
         fs::create_dir_all(&dest_dir).unwrap();
 
         let trust = Arc::new(TrustStore::in_memory());
@@ -1572,7 +1579,9 @@ mod tests {
                 .body(())
                 .unwrap();
             let mut s = send_request.send_request(req).await.unwrap();
-            s.send_data(Bytes::from(prepare_body.clone())).await.unwrap();
+            s.send_data(Bytes::from(prepare_body.clone()))
+                .await
+                .unwrap();
             s.finish().await.unwrap();
             let resp = s.recv_response().await.unwrap();
             assert_eq!(resp.status(), expected_status);
@@ -1580,7 +1589,10 @@ mod tests {
         }
 
         // After Block decision, peer is persisted as Blocked and never prompts again.
-        assert_eq!(trust.status(&client_id.fingerprint), PeerTrustStatus::Blocked);
+        assert_eq!(
+            trust.status(&client_id.fingerprint),
+            PeerTrustStatus::Blocked
+        );
 
         client_conn.close(0u32.into(), b"done");
         client_ep.wait_idle().await;

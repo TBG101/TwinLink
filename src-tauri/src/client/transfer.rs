@@ -718,9 +718,7 @@ pub async fn cancel_transfer(state: State<'_, TransferState>) -> Result<(), Stri
 
     if let Some(s) = session {
         if let (Some(mut send_request), Some(session_id)) = (s.send_request, s.session_id) {
-            let uri = format!(
-                "https://twinlink/api/transfer/cancel?sessionId={session_id}"
-            );
+            let uri = format!("https://twinlink/api/transfer/cancel?sessionId={session_id}");
             if let Ok(req) = Request::builder().method(Method::POST).uri(uri).body(()) {
                 if let Ok(mut stream) = send_request.send_request(req).await {
                     let _ = stream.finish().await;
