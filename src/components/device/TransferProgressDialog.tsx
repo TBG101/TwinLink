@@ -21,6 +21,9 @@ export function TransferProgressDialog({
 
   let title: string;
   switch (progress.status) {
+    case "awaitingApproval":
+      title = "Waiting for receiver...";
+      break;
     case "preparing":
       title = "Preparing transfer...";
       break;
@@ -56,7 +59,9 @@ export function TransferProgressDialog({
 
         {progress.currentFileName && (
           <div className="mb-3 truncate text-sm font-medium text-text-primary">
-            {progress.currentFileName}
+            {progress.status === "awaitingApproval"
+              ? `Waiting for ${progress.currentFileName} to accept`
+              : progress.currentFileName}
           </div>
         )}
 
@@ -65,12 +70,14 @@ export function TransferProgressDialog({
             className={`h-full rounded-full transition-[width] duration-120 ${
               progress.status === "error" ? "bg-danger" : "bg-success"
             } ${
-              progress.status === "preparing"
+              progress.status === "preparing" ||
+              progress.status === "awaitingApproval"
                 ? "w-[40%] animate-indeterminate"
                 : ""
             }`}
             style={
-              progress.status === "preparing"
+              progress.status === "preparing" ||
+              progress.status === "awaitingApproval"
                 ? undefined
                 : { width: `${pct}%` }
             }

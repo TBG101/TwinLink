@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::time::Duration;
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -97,6 +98,13 @@ pub async fn connect_host(
         }
     };
 
+    if let Err(err) = await_control_ready(&conn).await {
+        log::warn!("Control session rejected by {ip}:{port} (fp={fp_short}): {err}");
+        conn.close(0u32.into(), b"rejected");
+        drop(endpoint);
+        return Err(err);
+    }
+
     let mut guard = state.connection.lock().await;
     if let Some(prev) = guard.take() {
         log::debug!(
@@ -124,6 +132,46 @@ pub async fn disconnect_host(state: State<'_, RemoteState>) -> Result<(), String
         prev.conn.close(0u32.into(), b"disconnect");
     }
     Ok(())
+}
+
+fn map_control_close_error(frame: &quinn::ApplicationClose) -> String {
+    let code = frame.error_code.into_inner();
+    let reason = String::from_utf8_lossy(&frame.reason);
+    if code == 4003 || reason == "blocked" {
+        "BLOCKED: This device is blocked by the host".to_string()
+    } else if code == 4001 || reason == "not-paired" {
+        "NOT_PAIRED: Pair with this device to control it".to_string()
+    } else {
+        format!("Control connection closed by host ({reason})")
+    }
+}
+
+async fn await_control_ready(conn: &quinn::Connection) -> Result<(), String> {
+    let wait = tokio::time::timeout(Duration::from_secs(5), async {
+        match conn.accept_uni().await {
+            Ok(mut recv) => {
+                let bytes = recv
+                    .read_to_end(16)
+                    .await
+                    .map_err(|e| format!("Failed reading control ready ack: {e}"))?;
+                if bytes.first() == Some(&0x01) {
+                    Ok(())
+                } else {
+                    Err("Unexpected control handshake response".to_string())
+                }
+            }
+            Err(quinn::ConnectionError::ApplicationClosed(frame)) => {
+                Err(map_control_close_error(&frame))
+            }
+            Err(err) => Err(format!("Control handshake failed: {err}")),
+        }
+    })
+    .await;
+
+    match wait {
+        Ok(res) => res,
+        Err(_) => Err("Timed out waiting for host control authorization".to_string()),
+    }
 }
 
 #[tauri::command]

@@ -4,6 +4,7 @@ import { formatShortFingerprint, type TwinLinkHost } from "../../api/types";
 interface DeviceCardProps {
   host: TwinLinkHost;
   index: number;
+  trustStatus?: "paired" | "blocked" | "unknown";
   onSelect: (host: TwinLinkHost) => void;
 }
 
@@ -37,7 +38,12 @@ function getFallbackName(host: TwinLinkHost): string {
   }
 }
 
-export function DeviceCard({ host, index, onSelect }: DeviceCardProps) {
+export function DeviceCard({
+  host,
+  index,
+  trustStatus = "unknown",
+  onSelect,
+}: DeviceCardProps) {
   const isMobile = host.deviceType === "android" || host.deviceType === "ios";
   const deviceLabel = getDeviceLabel(host);
 
@@ -59,6 +65,16 @@ export function DeviceCard({ host, index, onSelect }: DeviceCardProps) {
           <span className="shrink-0 rounded-md bg-surface-high px-2 py-0.5 text-[11px] font-medium text-text-muted">
             {deviceLabel}
           </span>
+          {trustStatus === "paired" && (
+            <span className="shrink-0 rounded-md bg-success/14 px-2 py-0.5 text-[11px] font-semibold text-success">
+              Paired
+            </span>
+          )}
+          {trustStatus === "blocked" && (
+            <span className="shrink-0 rounded-md bg-danger/14 px-2 py-0.5 text-[11px] font-semibold text-danger">
+              Blocked
+            </span>
+          )}
         </div>
         <div className="mt-1 flex items-center gap-1.5 truncate text-[13px] text-text-muted">
           <span className="truncate">{host.address}</span>

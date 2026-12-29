@@ -3,21 +3,34 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use h3::server::RequestStream;
 use http::{Method, Request, Response, StatusCode};
 use tauri::{AppHandle, Emitter};
+#[cfg(desktop)]
+use tauri::Manager;
+use tauri_plugin_notification::NotificationExt;
 use tokio::io::{AsyncWriteExt, BufWriter};
+use uuid::Uuid;
 
+use crate::client::models::{DeviceOs, DeviceType};
 use crate::host::transfer::history::{DownloadHistoryEntry, DownloadHistoryStore};
 use crate::host::transfer::session::{
     PrepareUploadRequest, SessionStore, TransferError, ValidatedUpload,
 };
 use crate::settings::SettingsStore;
+use crate::trust::{
+    now_ms, BlockedDevice, ControlRegistry, IncomingTransferCompletedEvent, IncomingTransferFile,
+    IncomingTransferRequest, PairCompleteRequest, PairCompleteResponse, PairVerifyError,
+    PairingManager, PeerTrustStatus, PendingTransferManager, TransferDecision, TrustStore,
+    TrustedDevice,
+};
 
 const MAX_PREPARE_BODY_BYTES: usize = 1024 * 1024; // 1 MB
 const STREAM_CHUNK_SIZE: usize = 64 * 1024; // 64 KB
+const TRANSFER_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 type H3Stream = RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
@@ -33,6 +46,11 @@ struct TransferContext {
     default_dest_dir: PathBuf,
     history: Arc<DownloadHistoryStore>,
     settings: Arc<SettingsStore>,
+    trust: Arc<TrustStore>,
+    pairing: Arc<PairingManager>,
+    pending_transfers: Arc<PendingTransferManager>,
+    control_registry: Arc<ControlRegistry>,
+    own_fingerprint: String,
     app_handle: Option<AppHandle>,
 }
 
@@ -55,6 +73,11 @@ pub async fn handle_h3_connection(
     default_dest_dir: PathBuf,
     history: Arc<DownloadHistoryStore>,
     settings: Arc<SettingsStore>,
+    trust: Arc<TrustStore>,
+    pairing: Arc<PairingManager>,
+    pending_transfers: Arc<PendingTransferManager>,
+    control_registry: Arc<ControlRegistry>,
+    own_fingerprint: String,
     app_handle: Option<AppHandle>,
 ) {
     let peer = extract_peer_info(&conn);
@@ -63,8 +86,14 @@ pub async fn handle_h3_connection(
         default_dest_dir,
         history,
         settings,
+        trust,
+        pairing,
+        pending_transfers,
+        control_registry,
+        own_fingerprint,
         app_handle,
     };
+    let conn_watch = conn.clone();
     let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
         match h3::server::Connection::new(h3_quinn::Connection::new(conn)).await {
             Ok(c) => c,
@@ -79,6 +108,7 @@ pub async fn handle_h3_connection(
             Ok(Some(resolver)) => {
                 let ctx = ctx.clone();
                 let peer = peer.clone();
+                let conn_watch = conn_watch.clone();
                 tokio::spawn(async move {
                     let (req, stream) = match resolver.resolve_request().await {
                         Ok(pair) => pair,
@@ -90,7 +120,7 @@ pub async fn handle_h3_connection(
                             return;
                         }
                     };
-                    handle_request(req, stream, &ctx, &peer).await;
+                    handle_request(req, stream, &ctx, &peer, &conn_watch).await;
                 });
             }
             Ok(None) => break,
@@ -137,11 +167,40 @@ async fn send_json_response(stream: &mut H3Stream, status: StatusCode, json: Str
     let _ = stream.finish().await;
 }
 
+async fn send_error_json(stream: &mut H3Stream, status: StatusCode, body: serde_json::Value) {
+    send_json_response(stream, status, body.to_string()).await;
+}
+
+async fn read_stream_body(
+    stream: &mut H3Stream,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let mut body = Vec::new();
+    loop {
+        match stream.recv_data().await {
+            Ok(Some(mut chunk)) => {
+                while chunk.has_remaining() {
+                    let bytes = chunk.chunk();
+                    if body.len() + bytes.len() > max_bytes {
+                        return Err("oversized");
+                    }
+                    body.extend_from_slice(bytes);
+                    let len = bytes.len();
+                    chunk.advance(len);
+                }
+            }
+            Ok(None) => return Ok(body),
+            Err(_) => return Err("read_failed"),
+        }
+    }
+}
+
 async fn handle_request(
     req: Request<()>,
     mut stream: H3Stream,
     ctx: &TransferContext,
     peer: &PeerInfo,
+    conn: &quinn::Connection,
 ) {
     if req.method() != Method::POST {
         log::debug!(
@@ -163,8 +222,14 @@ async fn handle_request(
     let query_str = req.uri().query().unwrap_or("");
 
     match path {
+        "/api/pair/complete" => {
+            handle_pair_complete(&mut stream, ctx, peer).await;
+        }
+        "/api/pair/unpair" => {
+            handle_pair_unpair(&mut stream, ctx, peer).await;
+        }
         "/api/transfer/prepare-upload" => {
-            handle_prepare_upload(&mut stream, ctx, peer).await;
+            handle_prepare_upload(&mut stream, ctx, peer, conn).await;
         }
         "/api/transfer/upload" => {
             let params = parse_query(query_str);
@@ -181,46 +246,230 @@ async fn handle_request(
     }
 }
 
-async fn handle_prepare_upload(stream: &mut H3Stream, ctx: &TransferContext, peer: &PeerInfo) {
-    let dest_dir = ctx.settings.resolve_download_dir(&ctx.default_dest_dir);
-    if let Err(err) = tokio::fs::create_dir_all(&dest_dir).await {
-        log::warn!(
-            "Failed to ensure download directory '{}': {err}",
-            dest_dir.display()
-        );
+async fn handle_pair_complete(stream: &mut H3Stream, ctx: &TransferContext, peer: &PeerInfo) {
+    let Some(peer_fp) = peer.fingerprint.clone() else {
+        send_error_json(
+            stream,
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "code": "no_cert", "message": "Client certificate required" }),
+        )
+        .await;
+        return;
+    };
+
+    if ctx.trust.status(&peer_fp) == PeerTrustStatus::Blocked {
+        send_error_json(
+            stream,
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "code": "blocked", "message": "This device is blocked" }),
+        )
+        .await;
+        return;
     }
 
-    let mut body = Vec::new();
-    loop {
-        match stream.recv_data().await {
-            Ok(Some(mut chunk)) => {
-                while chunk.has_remaining() {
-                    let bytes = chunk.chunk();
-                    if body.len() + bytes.len() > MAX_PREPARE_BODY_BYTES {
-                        log::warn!(
-                            "Rejected oversized prepare-upload body from {}",
-                            peer.address
-                        );
-                        send_text_response(stream, StatusCode::BAD_REQUEST, "Invalid request body")
-                            .await;
-                        return;
-                    }
-                    body.extend_from_slice(bytes);
-                    let len = bytes.len();
-                    chunk.advance(len);
-                }
-            }
-            Ok(None) => break,
-            Err(err) => {
-                log::warn!(
-                    "Failed reading prepare-upload body from {}: {err}",
-                    peer.address
-                );
-                send_text_response(stream, StatusCode::BAD_REQUEST, "Invalid request body").await;
-                return;
-            }
+    let body = match read_stream_body(stream, 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            send_text_response(stream, StatusCode::BAD_REQUEST, "Invalid request body").await;
+            return;
+        }
+    };
+
+    let parsed: PairCompleteRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            log::warn!("Invalid pair-complete JSON from {}: {err}", peer.address);
+            send_text_response(stream, StatusCode::BAD_REQUEST, "Invalid JSON").await;
+            return;
+        }
+    };
+
+    match ctx.pairing.verify_and_consume(&parsed.pin) {
+        Ok(()) => {}
+        Err(PairVerifyError::NoActiveSession | PairVerifyError::Expired) => {
+            send_error_json(
+                stream,
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "code": "no_session",
+                    "message": "Pairing session is not active or has expired"
+                }),
+            )
+            .await;
+            return;
+        }
+        Err(PairVerifyError::InvalidPin { remaining }) => {
+            send_error_json(
+                stream,
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({
+                    "code": "invalid_pin",
+                    "message": "Invalid PIN",
+                    "remainingAttempts": remaining
+                }),
+            )
+            .await;
+            return;
+        }
+        Err(PairVerifyError::LockedOut) => {
+            send_error_json(
+                stream,
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({
+                    "code": "locked_out",
+                    "message": "Too many invalid attempts; start a new pairing session"
+                }),
+            )
+            .await;
+            return;
         }
     }
+
+    let now = now_ms();
+    let trusted = TrustedDevice {
+        fingerprint: peer_fp.clone(),
+        name: if parsed.device_name.trim().is_empty() {
+            peer.address.clone()
+        } else {
+            parsed.device_name.trim().to_string()
+        },
+        device_type: parsed.device_type,
+        os: parsed.os,
+        paired_at_ms: now,
+        last_seen_at_ms: now,
+    };
+
+    let snapshot = match ctx.trust.pair(trusted.clone()) {
+        Ok(s) => s,
+        Err(err) => {
+            log::error!("Failed to persist paired device: {err}");
+            send_text_response(
+                stream,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to save pairing",
+            )
+            .await;
+            return;
+        }
+    };
+
+    if let Some(app) = ctx.app_handle.as_ref() {
+        let _ = app.emit("trust-store-updated", &snapshot);
+        let _ = app.emit("pair-session-completed", &trusted);
+    }
+
+    log::info!(
+        "Pairing completed with '{}' ({}, fp={})",
+        trusted.name,
+        peer.address,
+        crate::logging::short_fp(&peer_fp)
+    );
+
+    let own_name = crate::host::effective_device_name(&ctx.settings.get());
+    let resp = PairCompleteResponse {
+        device_name: own_name,
+        device_type: crate::host::current_device_type(),
+        os: crate::host::current_os(),
+        fingerprint: ctx.own_fingerprint.clone(),
+    };
+    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+    send_json_response(stream, StatusCode::OK, json).await;
+}
+
+async fn handle_pair_unpair(stream: &mut H3Stream, ctx: &TransferContext, peer: &PeerInfo) {
+    let Some(peer_fp) = peer.fingerprint.as_deref() else {
+        send_text_response(stream, StatusCode::UNAUTHORIZED, "Unauthorized").await;
+        return;
+    };
+
+    if let Ok(snapshot) = ctx.trust.unpair(peer_fp) {
+        ctx.control_registry
+            .disconnect_peer(peer_fp, 4001, b"not-paired");
+        if let Some(app) = ctx.app_handle.as_ref() {
+            let _ = app.emit("trust-store-updated", &snapshot);
+        }
+        log::info!(
+            "Peer {} (fp={}) requested unpair",
+            peer.address,
+            crate::logging::short_fp(peer_fp)
+        );
+    }
+    send_text_response(stream, StatusCode::OK, "").await;
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn show_notification(app: &AppHandle, title: &str, body: &str) {
+    if let Err(err) = app.notification().builder().title(title).body(body).show() {
+        log::debug!("Failed to show OS notification: {err}");
+    }
+}
+
+async fn handle_prepare_upload(
+    stream: &mut H3Stream,
+    ctx: &TransferContext,
+    peer: &PeerInfo,
+    conn: &quinn::Connection,
+) {
+    let Some(peer_fp) = peer.fingerprint.clone() else {
+        send_error_json(
+            stream,
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "code": "no_cert", "message": "Client certificate required" }),
+        )
+        .await;
+        return;
+    };
+
+    let trust_status = ctx.trust.status(&peer_fp);
+    if trust_status == PeerTrustStatus::Blocked {
+        log::info!(
+            "Rejected transfer prepare from blocked peer {} (fp={})",
+            peer.address,
+            crate::logging::short_fp(&peer_fp)
+        );
+        send_error_json(
+            stream,
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "code": "blocked", "message": "This device is blocked" }),
+        )
+        .await;
+        return;
+    }
+
+    let body = match read_stream_body(stream, MAX_PREPARE_BODY_BYTES).await {
+        Ok(b) => b,
+        Err("oversized") => {
+            log::warn!(
+                "Rejected oversized prepare-upload body from {}",
+                peer.address
+            );
+            send_text_response(stream, StatusCode::BAD_REQUEST, "Invalid request body").await;
+            return;
+        }
+        Err(_) => {
+            log::warn!(
+                "Failed reading prepare-upload body from {}",
+                peer.address
+            );
+            send_text_response(stream, StatusCode::BAD_REQUEST, "Invalid request body").await;
+            return;
+        }
+    };
 
     let parsed: PrepareUploadRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,
@@ -240,8 +489,174 @@ async fn handle_prepare_upload(stream: &mut H3Stream, ctx: &TransferContext, pee
         return;
     }
 
+    let sender_device_type = parsed.sender_device_type.unwrap_or(DeviceType::Desktop);
+    let sender_os = parsed.sender_os.unwrap_or(DeviceOs::Unknown);
+    let paired_record = if trust_status == PeerTrustStatus::Paired {
+        ctx.trust.get_paired(&peer_fp)
+    } else {
+        None
+    };
+    let sender_name = paired_record
+        .as_ref()
+        .map(|d| d.name.clone())
+        .or_else(|| {
+            parsed
+                .sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| peer.address.clone());
+
+    let auto_accepted = trust_status == PeerTrustStatus::Paired;
+    if auto_accepted {
+        ctx.trust.touch_last_seen(&peer_fp);
+    } else {
+        let request_id = Uuid::new_v4().to_string();
+        let file_count = parsed.files.len();
+        let total_bytes: u64 = parsed.files.values().map(|f| f.size).sum();
+        let files: Vec<IncomingTransferFile> = parsed
+            .files
+            .values()
+            .map(|f| IncomingTransferFile {
+                file_name: f.file_name.clone(),
+                size: f.size,
+            })
+            .collect();
+
+        let rx = ctx.pending_transfers.register(request_id.clone());
+        let prompt = IncomingTransferRequest {
+            request_id: request_id.clone(),
+            sender_name: sender_name.clone(),
+            sender_fingerprint: peer_fp.clone(),
+            sender_address: peer.address.clone(),
+            sender_device_type,
+            sender_os,
+            file_count,
+            total_bytes,
+            files,
+        };
+
+        if let Some(app) = ctx.app_handle.as_ref() {
+            let _ = app.emit("incoming-transfer-request", &prompt);
+            #[cfg(desktop)]
+            {
+                let needs_attention = app
+                    .get_webview_window("main")
+                    .and_then(|w| w.is_visible().ok())
+                    .map(|visible| !visible)
+                    .unwrap_or(false);
+                if needs_attention {
+                    show_notification(
+                        app,
+                        &format!("Incoming files from {sender_name}"),
+                        "Open TwinLink to accept, decline, or block.",
+                    );
+                }
+            }
+        }
+
+        let decision = tokio::select! {
+            res = rx => res.ok(),
+            _ = tokio::time::sleep(TRANSFER_APPROVAL_TIMEOUT) => {
+                ctx.pending_transfers.remove(&request_id);
+                if let Some(app) = ctx.app_handle.as_ref() {
+                    let _ = app.emit("incoming-transfer-request-dismissed", &request_id);
+                }
+                send_error_json(
+                    stream,
+                    StatusCode::REQUEST_TIMEOUT,
+                    serde_json::json!({
+                        "code": "timeout",
+                        "message": "Transfer request timed out"
+                    }),
+                )
+                .await;
+                return;
+            }
+            _ = conn.closed() => {
+                ctx.pending_transfers.remove(&request_id);
+                if let Some(app) = ctx.app_handle.as_ref() {
+                    let _ = app.emit("incoming-transfer-request-dismissed", &request_id);
+                }
+                return;
+            }
+        };
+
+        match decision {
+            Some(TransferDecision::Accept) => {}
+            Some(TransferDecision::Decline) => {
+                send_error_json(
+                    stream,
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({
+                        "code": "declined",
+                        "message": "Transfer declined by receiver"
+                    }),
+                )
+                .await;
+                return;
+            }
+            Some(TransferDecision::Block) => {
+                if let Ok(snapshot) = ctx.trust.block(BlockedDevice {
+                    fingerprint: peer_fp.clone(),
+                    name: sender_name.clone(),
+                    device_type: sender_device_type,
+                    os: sender_os,
+                    blocked_at_ms: now_ms(),
+                }) {
+                    ctx.control_registry
+                        .disconnect_peer(&peer_fp, 4003, b"blocked");
+                    if let Some(app) = ctx.app_handle.as_ref() {
+                        let _ = app.emit("trust-store-updated", &snapshot);
+                    }
+                }
+                send_error_json(
+                    stream,
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({
+                        "code": "blocked",
+                        "message": "This device is blocked"
+                    }),
+                )
+                .await;
+                return;
+            }
+            None => {
+                if let Some(app) = ctx.app_handle.as_ref() {
+                    let _ = app.emit("incoming-transfer-request-dismissed", &request_id);
+                }
+                send_error_json(
+                    stream,
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({
+                        "code": "declined",
+                        "message": "Transfer request was canceled"
+                    }),
+                )
+                .await;
+                return;
+            }
+        }
+    }
+
+    let dest_dir = ctx.settings.resolve_download_dir(&ctx.default_dest_dir);
+    if let Err(err) = tokio::fs::create_dir_all(&dest_dir).await {
+        log::warn!(
+            "Failed to ensure download directory '{}': {err}",
+            dest_dir.display()
+        );
+    }
+
     let file_count = parsed.files.len();
-    let response_payload = ctx.store.create_session(&dest_dir, parsed);
+    let response_payload = ctx.store.create_session(
+        &dest_dir,
+        parsed,
+        Some(peer_fp.clone()),
+        sender_name,
+        auto_accepted,
+    );
     let json = match serde_json::to_string(&response_payload) {
         Ok(j) => j,
         Err(err) => {
@@ -256,15 +671,11 @@ async fn handle_prepare_upload(stream: &mut H3Stream, ctx: &TransferContext, pee
         }
     };
 
-    let peer_fp = peer
-        .fingerprint
-        .as_deref()
-        .map(crate::logging::short_fp)
-        .unwrap_or_else(|| "none".to_string());
     log::info!(
-        "Prepared incoming transfer session {} from {} (fp={peer_fp}, files={file_count}, dest={})",
+        "Prepared incoming transfer session {} from {} (fp={}, files={file_count}, auto_accepted={auto_accepted}, dest={})",
         response_payload.session_id,
         peer.address,
+        crate::logging::short_fp(&peer_fp),
         dest_dir.display()
     );
     send_json_response(stream, StatusCode::OK, json).await;
@@ -293,7 +704,10 @@ async fn handle_upload(
         safe_name,
         file_type,
         size: _expected_size,
-    } = match ctx.store.validate_and_get_file(session_id, file_id, token) {
+    } = match ctx
+        .store
+        .validate_and_get_file(session_id, file_id, token, peer.fingerprint.as_deref())
+    {
         Ok(v) => v,
         Err(TransferError::SessionNotFound | TransferError::FileNotFound) => {
             log::warn!(
@@ -441,7 +855,7 @@ async fn handle_upload(
         }
     };
 
-    ctx.store.mark_completed(session_id, file_id);
+    let completed_summary = ctx.store.mark_completed(session_id, file_id);
 
     let peer_fp = peer
         .fingerprint
@@ -470,6 +884,42 @@ async fn handle_upload(
             }
             Err(err) => {
                 log::warn!("Failed to record download history: {err}");
+            }
+        }
+    }
+
+    if let Some(summary) = completed_summary {
+        if summary.auto_accepted {
+            let event = IncomingTransferCompletedEvent {
+                sender_name: summary.sender_name.clone(),
+                sender_fingerprint: summary.sender_fingerprint.clone(),
+                file_count: summary.file_count,
+                first_file_name: summary.first_file_name.clone(),
+                total_bytes: summary.total_bytes,
+            };
+            if let Some(app) = ctx.app_handle.as_ref() {
+                let _ = app.emit("incoming-transfer-completed", &event);
+                let title = if summary.file_count == 1 {
+                    "File received"
+                } else {
+                    "Files received"
+                };
+                let body = if summary.file_count == 1 {
+                    format!(
+                        "Received \"{}\" ({}) from {}",
+                        summary.first_file_name,
+                        format_bytes_short(summary.total_bytes),
+                        summary.sender_name
+                    )
+                } else {
+                    format!(
+                        "Received {} files ({}) from {}",
+                        summary.file_count,
+                        format_bytes_short(summary.total_bytes),
+                        summary.sender_name
+                    )
+                };
+                show_notification(app, title, &body);
             }
         }
     }
@@ -519,7 +969,7 @@ async fn handle_cancel(
         return;
     };
 
-    if store.cancel_session(session_id) {
+    if store.cancel_session(session_id, peer.fingerprint.as_deref()) {
         log::info!(
             "Canceled transfer session {session_id} (requested by {})",
             peer.address
@@ -601,10 +1051,25 @@ mod tests {
         let store = Arc::new(SessionStore::new());
         let history = Arc::new(DownloadHistoryStore::in_memory());
         let settings = Arc::new(SettingsStore::in_memory_with(AppSettings::default()));
+        let trust = Arc::new(TrustStore::in_memory());
+        trust
+            .pair(TrustedDevice {
+                fingerprint: client_id.fingerprint.clone(),
+                name: "Test Client".to_string(),
+                device_type: DeviceType::Desktop,
+                os: DeviceOs::Windows,
+                paired_at_ms: 0,
+                last_seen_at_ms: 0,
+            })
+            .unwrap();
+        let pairing = Arc::new(PairingManager::new());
+        let pending = Arc::new(PendingTransferManager::new());
+        let control_reg = Arc::new(ControlRegistry::new());
         let accept_ep = server_ep.clone();
         let accept_dest = dest_dir.clone();
         let accept_history = Arc::clone(&history);
         let accept_settings = Arc::clone(&settings);
+        let server_fp = server_id.fingerprint.clone();
         tokio::spawn(async move {
             if let Some(incoming) = accept_ep.accept().await {
                 if let Ok(conn) = incoming.await {
@@ -614,6 +1079,11 @@ mod tests {
                         accept_dest,
                         accept_history,
                         accept_settings,
+                        trust,
+                        pairing,
+                        pending,
+                        control_reg,
+                        server_fp,
                         None,
                     )
                     .await;
@@ -746,6 +1216,22 @@ mod tests {
             ..AppSettings::default()
         }));
 
+        let trust = Arc::new(TrustStore::in_memory());
+        trust
+            .pair(TrustedDevice {
+                fingerprint: client_id.fingerprint.clone(),
+                name: "Test Client".to_string(),
+                device_type: DeviceType::Desktop,
+                os: DeviceOs::Windows,
+                paired_at_ms: 0,
+                last_seen_at_ms: 0,
+            })
+            .unwrap();
+        let pairing = Arc::new(PairingManager::new());
+        let pending = Arc::new(PendingTransferManager::new());
+        let control_reg = Arc::new(ControlRegistry::new());
+        let server_fp = server_id.fingerprint.clone();
+
         let accept_ep = server_ep.clone();
         let accept_default = default_dir.clone();
         let accept_history = Arc::clone(&history);
@@ -759,6 +1245,11 @@ mod tests {
                         accept_default,
                         accept_history,
                         accept_settings,
+                        trust,
+                        pairing,
+                        pending,
+                        control_reg,
+                        server_fp,
                         None,
                     )
                     .await;
@@ -853,5 +1344,325 @@ mod tests {
         server_ep.close(0u32.into(), b"done");
         let _ = fs::remove_dir_all(&default_dir);
         let _ = fs::remove_dir_all(&custom_dir);
+    }
+
+    async fn spawn_h3_test_host(
+        server_id: &crate::identity::DeviceIdentity,
+        dest_dir: PathBuf,
+        trust: Arc<TrustStore>,
+        pairing: Arc<PairingManager>,
+        pending: Arc<PendingTransferManager>,
+        control_reg: Arc<ControlRegistry>,
+    ) -> (u16, quinn::Endpoint) {
+        use crate::settings::AppSettings;
+
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let server_config = build_server_config(server_id).unwrap();
+        let server_ep = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        let store = Arc::new(SessionStore::new());
+        let history = Arc::new(DownloadHistoryStore::in_memory());
+        let settings = Arc::new(SettingsStore::in_memory_with(AppSettings::default()));
+        let accept_ep = server_ep.clone();
+        let server_fp = server_id.fingerprint.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = accept_ep.accept().await {
+                let store = Arc::clone(&store);
+                let dest = dest_dir.clone();
+                let history = Arc::clone(&history);
+                let settings = Arc::clone(&settings);
+                let trust = Arc::clone(&trust);
+                let pairing = Arc::clone(&pairing);
+                let pending = Arc::clone(&pending);
+                let control_reg = Arc::clone(&control_reg);
+                let server_fp = server_fp.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        handle_h3_connection(
+                            conn,
+                            store,
+                            dest,
+                            history,
+                            settings,
+                            trust,
+                            pairing,
+                            pending,
+                            control_reg,
+                            server_fp,
+                            None,
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+        (port, server_ep)
+    }
+
+    #[tokio::test]
+    async fn h3_pair_complete_pairs_peer_and_rejects_wrong_pin() {
+        let server_id = generate_identity().unwrap();
+        let client_id = generate_identity().unwrap();
+        let dest_dir = std::env::temp_dir().join(format!("twinlink_pair_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let trust = Arc::new(TrustStore::in_memory());
+        let pairing = Arc::new(PairingManager::new());
+        let pending = Arc::new(PendingTransferManager::new());
+        let control_reg = Arc::new(ControlRegistry::new());
+        let (port, server_ep) = spawn_h3_test_host(
+            &server_id,
+            dest_dir.clone(),
+            Arc::clone(&trust),
+            Arc::clone(&pairing),
+            pending,
+            control_reg,
+        )
+        .await;
+
+        let session = pairing.start_session(&server_id.fingerprint, port, "Host PC");
+
+        let (client_ep, client_conn) = connect_quic(
+            IpAddr::from([127, 0, 0, 1]),
+            port,
+            &client_id,
+            Some(&server_id.fingerprint),
+            ALPN_H3,
+        )
+        .await
+        .unwrap();
+        let (mut driver, mut send_request) =
+            h3::client::new(h3_quinn::Connection::new(client_conn.clone()))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+
+        let wrong_pin = if session.pin == "000000" {
+            "111111".to_string()
+        } else {
+            "000000".to_string()
+        };
+        let bad_req = Request::builder()
+            .method(Method::POST)
+            .uri("https://twinlink/api/pair/complete")
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap();
+        let mut s1 = send_request.send_request(bad_req).await.unwrap();
+        let bad_body = serde_json::to_vec(&PairCompleteRequest {
+            pin: wrong_pin,
+            device_name: "Pixel 8".to_string(),
+            device_type: DeviceType::Android,
+            os: DeviceOs::Android,
+        })
+        .unwrap();
+        s1.send_data(Bytes::from(bad_body)).await.unwrap();
+        s1.finish().await.unwrap();
+        let r1 = s1.recv_response().await.unwrap();
+        assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(trust.status(&client_id.fingerprint), PeerTrustStatus::Unknown);
+
+        let ok_req = Request::builder()
+            .method(Method::POST)
+            .uri("https://twinlink/api/pair/complete")
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap();
+        let mut s2 = send_request.send_request(ok_req).await.unwrap();
+        let ok_body = serde_json::to_vec(&PairCompleteRequest {
+            pin: session.pin,
+            device_name: "Pixel 8".to_string(),
+            device_type: DeviceType::Android,
+            os: DeviceOs::Android,
+        })
+        .unwrap();
+        s2.send_data(Bytes::from(ok_body)).await.unwrap();
+        s2.finish().await.unwrap();
+        let r2 = s2.recv_response().await.unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(trust.status(&client_id.fingerprint), PeerTrustStatus::Paired);
+
+        client_conn.close(0u32.into(), b"done");
+        client_ep.wait_idle().await;
+        server_ep.close(0u32.into(), b"done");
+        let _ = fs::remove_dir_all(&dest_dir);
+    }
+
+    #[tokio::test]
+    async fn h3_unpaired_transfer_honors_accept_decline_and_block() {
+        let server_id = generate_identity().unwrap();
+        let client_id = generate_identity().unwrap();
+        let dest_dir = std::env::temp_dir().join(format!("twinlink_unpaired_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let trust = Arc::new(TrustStore::in_memory());
+        let pairing = Arc::new(PairingManager::new());
+        let pending = Arc::new(PendingTransferManager::new());
+        let control_reg = Arc::new(ControlRegistry::new());
+        let (port, server_ep) = spawn_h3_test_host(
+            &server_id,
+            dest_dir.clone(),
+            Arc::clone(&trust),
+            pairing,
+            Arc::clone(&pending),
+            control_reg,
+        )
+        .await;
+
+        let (client_ep, client_conn) = connect_quic(
+            IpAddr::from([127, 0, 0, 1]),
+            port,
+            &client_id,
+            Some(&server_id.fingerprint),
+            ALPN_H3,
+        )
+        .await
+        .unwrap();
+        let (mut driver, mut send_request) =
+            h3::client::new(h3_quinn::Connection::new(client_conn.clone()))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+
+        let mut files = HashMap::new();
+        files.insert(
+            "f0".to_string(),
+            TestPrepareEntry {
+                id: "f0".to_string(),
+                file_name: "a.txt".to_string(),
+                size: 5,
+            },
+        );
+        let prepare_body = serde_json::to_vec(&TestPrepareRequest { files }).unwrap();
+
+        for (decision, expected_status) in [
+            (TransferDecision::Accept, StatusCode::OK),
+            (TransferDecision::Decline, StatusCode::FORBIDDEN),
+            (TransferDecision::Block, StatusCode::FORBIDDEN),
+        ] {
+            let pending_clone = Arc::clone(&pending);
+            let responder = tokio::spawn(async move {
+                for _ in 0..100 {
+                    let ids = pending_clone.pending_ids();
+                    if let Some(id) = ids.into_iter().next() {
+                        assert!(pending_clone.respond(&id, decision));
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("timed out waiting for pending transfer request");
+            });
+
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("https://twinlink/api/transfer/prepare-upload")
+                .header("content-type", "application/json")
+                .body(())
+                .unwrap();
+            let mut s = send_request.send_request(req).await.unwrap();
+            s.send_data(Bytes::from(prepare_body.clone())).await.unwrap();
+            s.finish().await.unwrap();
+            let resp = s.recv_response().await.unwrap();
+            assert_eq!(resp.status(), expected_status);
+            responder.await.unwrap();
+        }
+
+        // After Block decision, peer is persisted as Blocked and never prompts again.
+        assert_eq!(trust.status(&client_id.fingerprint), PeerTrustStatus::Blocked);
+
+        client_conn.close(0u32.into(), b"done");
+        client_ep.wait_idle().await;
+        server_ep.close(0u32.into(), b"done");
+        let _ = fs::remove_dir_all(&dest_dir);
+    }
+
+    #[tokio::test]
+    async fn h3_transfer_blocks_blocked_peer_and_respects_unpaired_decisions() {
+        let server_id = generate_identity().unwrap();
+        let client_id = generate_identity().unwrap();
+        let dest_dir = std::env::temp_dir().join(format!("twinlink_gate_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let trust = Arc::new(TrustStore::in_memory());
+        let pairing = Arc::new(PairingManager::new());
+        let pending = Arc::new(PendingTransferManager::new());
+        let control_reg = Arc::new(ControlRegistry::new());
+        let (port, server_ep) = spawn_h3_test_host(
+            &server_id,
+            dest_dir.clone(),
+            Arc::clone(&trust),
+            pairing,
+            Arc::clone(&pending),
+            control_reg,
+        )
+        .await;
+
+        // First block the client and confirm immediate 403.
+        trust
+            .block(BlockedDevice {
+                fingerprint: client_id.fingerprint.clone(),
+                name: "Blocked Phone".to_string(),
+                device_type: DeviceType::Android,
+                os: DeviceOs::Android,
+                blocked_at_ms: 0,
+            })
+            .unwrap();
+
+        let (client_ep, client_conn) = connect_quic(
+            IpAddr::from([127, 0, 0, 1]),
+            port,
+            &client_id,
+            Some(&server_id.fingerprint),
+            ALPN_H3,
+        )
+        .await
+        .unwrap();
+        let (mut driver, mut send_request) =
+            h3::client::new(h3_quinn::Connection::new(client_conn.clone()))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+
+        let mut files = HashMap::new();
+        files.insert(
+            "f0".to_string(),
+            TestPrepareEntry {
+                id: "f0".to_string(),
+                file_name: "a.txt".to_string(),
+                size: 5,
+            },
+        );
+        let prepare_body = serde_json::to_vec(&TestPrepareRequest { files }).unwrap();
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://twinlink/api/transfer/prepare-upload")
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap();
+        let mut s = send_request.send_request(req).await.unwrap();
+        s.send_data(Bytes::from(prepare_body)).await.unwrap();
+        s.finish().await.unwrap();
+        let resp = s.recv_response().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        client_conn.close(0u32.into(), b"done");
+        client_ep.wait_idle().await;
+        server_ep.close(0u32.into(), b"done");
+        let _ = fs::remove_dir_all(&dest_dir);
     }
 }

@@ -7,10 +7,18 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::client::models::{DeviceOs, DeviceType};
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrepareUploadRequest {
     pub files: HashMap<String, FileMetadata>,
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    #[serde(default)]
+    pub sender_device_type: Option<DeviceType>,
+    #[serde(default)]
+    pub sender_os: Option<DeviceOs>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,9 +58,26 @@ pub struct ValidatedUpload {
     pub size: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct CompletedSessionSummary {
+    pub sender_name: String,
+    pub sender_fingerprint: Option<String>,
+    pub file_count: usize,
+    pub first_file_name: String,
+    pub total_bytes: u64,
+    pub auto_accepted: bool,
+}
+
 #[derive(Debug)]
 pub struct TransferSession {
     pub canceled: AtomicBool,
+    pub summary_emitted: AtomicBool,
+    pub sender_fingerprint: Option<String>,
+    pub sender_name: String,
+    pub auto_accepted: bool,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub first_file_name: String,
     pub files: Mutex<HashMap<String, ExpectedFile>>,
 }
 
@@ -86,16 +111,25 @@ impl SessionStore {
         &self,
         dest_dir: &Path,
         req: PrepareUploadRequest,
+        sender_fingerprint: Option<String>,
+        sender_name: String,
+        auto_accepted: bool,
     ) -> PrepareUploadResponse {
         let session_id = Uuid::new_v4().to_string();
         let mut tokens = HashMap::with_capacity(req.files.len());
         let mut expected_files = HashMap::with_capacity(req.files.len());
         let mut reserved_paths = HashSet::new();
+        let mut total_bytes = 0u64;
+        let mut first_file_name = String::new();
 
         for (map_key, meta) in req.files {
             let file_id = if meta.id.is_empty() { map_key } else { meta.id };
             let token = Uuid::new_v4().to_string();
             let safe_name = sanitize_filename(&meta.file_name);
+            if first_file_name.is_empty() {
+                first_file_name = safe_name.clone();
+            }
+            total_bytes = total_bytes.saturating_add(meta.size);
             let final_path = unique_destination(dest_dir, &safe_name, &reserved_paths);
             reserved_paths.insert(final_path.clone());
 
@@ -117,8 +151,16 @@ impl SessionStore {
             );
         }
 
+        let total_files = expected_files.len();
         let session = Arc::new(TransferSession {
             canceled: AtomicBool::new(false),
+            summary_emitted: AtomicBool::new(false),
+            sender_fingerprint: sender_fingerprint.map(|s| s.trim().to_ascii_uppercase()),
+            sender_name,
+            auto_accepted,
+            total_files,
+            total_bytes,
+            first_file_name,
             files: Mutex::new(expected_files),
         });
 
@@ -136,6 +178,7 @@ impl SessionStore {
         session_id: &str,
         file_id: &str,
         token: &str,
+        peer_fp: Option<&str>,
     ) -> Result<ValidatedUpload, TransferError> {
         let session = {
             let sessions = self.sessions.lock().unwrap();
@@ -144,6 +187,13 @@ impl SessionStore {
                 .cloned()
                 .ok_or(TransferError::SessionNotFound)?
         };
+
+        if let Some(expected_fp) = session.sender_fingerprint.as_deref() {
+            let actual_fp = peer_fp.map(|s| s.trim().to_ascii_uppercase());
+            if actual_fp.as_deref() != Some(expected_fp) {
+                return Err(TransferError::InvalidToken);
+            }
+        }
 
         if session.is_canceled() {
             return Err(TransferError::SessionCanceled);
@@ -169,21 +219,42 @@ impl SessionStore {
         })
     }
 
-    pub fn mark_completed(&self, session_id: &str, file_id: &str) {
+    pub fn mark_completed(
+        &self,
+        session_id: &str,
+        file_id: &str,
+    ) -> Option<CompletedSessionSummary> {
         let session = {
             let sessions = self.sessions.lock().unwrap();
             sessions.get(session_id).cloned()
-        };
+        }?;
 
-        if let Some(session) = session {
+        let all_done = {
             let mut files = session.files.lock().unwrap();
             if let Some(entry) = files.get_mut(file_id) {
                 entry.completed = true;
             }
+            files.values().all(|e| e.completed)
+        };
+
+        if all_done
+            && !session.is_canceled()
+            && !session.summary_emitted.swap(true, Ordering::SeqCst)
+        {
+            Some(CompletedSessionSummary {
+                sender_name: session.sender_name.clone(),
+                sender_fingerprint: session.sender_fingerprint.clone(),
+                file_count: session.total_files,
+                first_file_name: session.first_file_name.clone(),
+                total_bytes: session.total_bytes,
+                auto_accepted: session.auto_accepted,
+            })
+        } else {
+            None
         }
     }
 
-    pub fn cancel_session(&self, session_id: &str) -> bool {
+    pub fn cancel_session(&self, session_id: &str, peer_fp: Option<&str>) -> bool {
         let session = {
             let sessions = self.sessions.lock().unwrap();
             sessions.get(session_id).cloned()
@@ -192,6 +263,13 @@ impl SessionStore {
         let Some(session) = session else {
             return false;
         };
+
+        if let Some(expected_fp) = session.sender_fingerprint.as_deref() {
+            let actual_fp = peer_fp.map(|s| s.trim().to_ascii_uppercase());
+            if actual_fp.as_deref() != Some(expected_fp) {
+                return false;
+            }
+        }
 
         session.canceled.store(true, Ordering::SeqCst);
 
@@ -287,18 +365,35 @@ mod tests {
             },
         );
 
-        let res = store.create_session(&temp_dir, PrepareUploadRequest { files });
+        let res = store.create_session(
+            &temp_dir,
+            PrepareUploadRequest {
+                files,
+                sender_name: Some("Tester".to_string()),
+                sender_device_type: Some(DeviceType::Desktop),
+                sender_os: Some(DeviceOs::Windows),
+            },
+            Some("AABB".to_string()),
+            "Tester".to_string(),
+            true,
+        );
         let token = res.files.get("f1").unwrap();
 
         assert_eq!(
             store
-                .validate_and_get_file(&res.session_id, "f1", "wrong-token")
+                .validate_and_get_file(&res.session_id, "f1", "wrong-token", Some("AABB"))
+                .unwrap_err(),
+            TransferError::InvalidToken
+        );
+        assert_eq!(
+            store
+                .validate_and_get_file(&res.session_id, "f1", token, Some("DEAD"))
                 .unwrap_err(),
             TransferError::InvalidToken
         );
 
         let validated = store
-            .validate_and_get_file(&res.session_id, "f1", token)
+            .validate_and_get_file(&res.session_id, "f1", token, Some("AABB"))
             .unwrap();
         assert_eq!(validated.size, 5);
         assert_eq!(validated.safe_name, "hello.txt");
@@ -310,11 +405,12 @@ mod tests {
         drop(f);
         assert!(validated.temp_path.exists());
 
-        assert!(store.cancel_session(&res.session_id));
+        assert!(!store.cancel_session(&res.session_id, Some("DEAD")));
+        assert!(store.cancel_session(&res.session_id, Some("AABB")));
         assert!(!validated.temp_path.exists());
         assert_eq!(
             store
-                .validate_and_get_file(&res.session_id, "f1", token)
+                .validate_and_get_file(&res.session_id, "f1", token, Some("AABB"))
                 .unwrap_err(),
             TransferError::SessionCanceled
         );

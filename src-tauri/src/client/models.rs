@@ -35,6 +35,7 @@ pub struct TwinLinkHost {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum TransferStatus {
+    AwaitingApproval,
     Preparing,
     Uploading,
     Completed,

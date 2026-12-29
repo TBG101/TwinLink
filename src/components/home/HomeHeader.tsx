@@ -1,4 +1,4 @@
-import { AlertCircle, History, RefreshCw, Settings } from "lucide-react";
+import { AlertCircle, History, QrCode, RefreshCw, Settings } from "lucide-react";
 import { formatShortFingerprint } from "../../api/types";
 
 interface HomeHeaderProps {
@@ -7,6 +7,7 @@ interface HomeHeaderProps {
   isRescanning: boolean;
   fingerprint?: string | null;
   onRescan: () => void;
+  onOpenPair: () => void;
   onOpenHistory: () => void;
   onOpenSettings: () => void;
 }
@@ -17,6 +18,7 @@ export function HomeHeader({
   isRescanning,
   fingerprint,
   onRescan,
+  onOpenPair,
   onOpenHistory,
   onOpenSettings,
 }: HomeHeaderProps) {
@@ -46,6 +48,15 @@ export function HomeHeader({
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            className="inline-flex h-[46px] w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-[14px] bg-surface-high text-text-primary transition duration-150 hover:bg-[#2b2b31] active:scale-[0.97]"
+            title="Pair a device"
+            aria-label="Pair a device"
+            onClick={onOpenPair}
+          >
+            <QrCode size={20} />
+          </button>
           <button
             type="button"
             className="inline-flex h-[46px] w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-[14px] bg-surface-high text-text-primary transition duration-150 hover:bg-[#2b2b31] active:scale-[0.97]"
